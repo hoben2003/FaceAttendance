@@ -1,347 +1,490 @@
 """
-gui.py
-=======
-Giao diện đồ họa Tkinter – phiên bản nâng cấp (dark theme, modern UI).
+gui.py — Giao diện đồ họa 4 tab, dark theme (v2)
 
-Class AttendanceApp chỉ chịu trách nhiệm hiển thị - mọi logic nhận diện
-nằm trong camera_worker.py, mọi logic lưu trữ/xuất báo cáo nằm trong
-database.py.
+Tab 1: Điểm danh  — video camera + bảng điểm danh hôm nay
+Tab 2: Dashboard  — thẻ thống kê (có mặt / vắng / tỉ lệ) + danh sách vắng
+Tab 3: Học sinh   — thêm / xóa / sửa + tải lại mã hóa
+Tab 4: Báo cáo   — lọc ngày/lớp, xuất Excel nâng cao
 """
 import threading
-import time
+import shutil
 from datetime import datetime
-
-import cv2
+from pathlib import Path
+from tkinter import filedialog, messagebox, simpledialog
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk
 from PIL import ImageTk, Image
+import cv2
 
-from config import CANVAS_WIDTH, CANVAS_HEIGHT, CAMERA_WIDTH, CAMERA_HEIGHT
-from database import empty_csv, export_to_excel, load_attendance_df
+from config import (
+    CANVAS_WIDTH, CANVAS_HEIGHT, CAMERA_WIDTH, CAMERA_HEIGHT,
+    COLOR_BG, COLOR_SURFACE, COLOR_PRIMARY, COLOR_SUCCESS,
+    COLOR_DANGER, COLOR_WARNING, COLOR_TEXT, COLOR_SUBTEXT,
+    IMAGE_DIR,
+)
+from database import (
+    empty_csv, export_to_excel, mark_attendance,
+    load_students, add_student, delete_student, update_student,
+    load_attendance_df, get_stats,
+)
 from camera_worker import RecognitionWorker
 
-# ── Bảng màu dark theme ──────────────────────────────────────────────────────
-BG_DARK      = "#0f1117"   # Nền chính
-BG_CARD      = "#1a1d27"   # Card / panel
-BG_HEADER    = "#12151e"   # Header bar
-ACCENT       = "#4f8ef7"   # Xanh dương accent
-ACCENT_GREEN = "#22c55e"   # Xanh lá (check-in thành công)
-ACCENT_RED   = "#ef4444"   # Đỏ (cảnh báo / Unknown)
-TEXT_PRIMARY = "#f1f5f9"   # Chữ chính
-TEXT_MUTED   = "#64748b"   # Chữ mờ
-BORDER       = "#2a2d3a"   # Viền nhẹ
 
-FONT_TITLE   = ("Segoe UI", 22, "bold")
-FONT_SUB     = ("Segoe UI", 11)
-FONT_LABEL   = ("Segoe UI", 10)
-FONT_MONO    = ("Consolas", 10)
-FONT_STAT    = ("Segoe UI", 18, "bold")
+# ══════════════════════════════════════════════════════════════════
+# Helpers UI
+# ══════════════════════════════════════════════════════════════════
+def _label(parent, text, size=10, bold=False, color=None, **kw):
+    return tk.Label(
+        parent, text=text,
+        font=("Segoe UI", size, "bold" if bold else "normal"),
+        bg=parent.cget("bg"), fg=color or COLOR_TEXT, **kw
+    )
 
 
+def _btn(parent, text, cmd, color=None, width=14, **kw):
+    color = color or COLOR_PRIMARY
+    return tk.Button(
+        parent, text=text, command=cmd,
+        font=("Segoe UI", 9, "bold"),
+        bg=color, fg="white", activebackground=color,
+        relief=tk.FLAT, cursor="hand2", width=width,
+        padx=6, pady=4, **kw
+    )
+
+
+def _card(parent, title, value, sub, color):
+    """Thẻ thống kê nhỏ."""
+    f = tk.Frame(parent, bg=COLOR_SURFACE, padx=16, pady=12)
+    tk.Label(f, text=title, font=("Segoe UI", 9), bg=COLOR_SURFACE, fg=COLOR_SUBTEXT).pack(anchor="w")
+    tk.Label(f, text=str(value), font=("Segoe UI", 26, "bold"), bg=COLOR_SURFACE, fg=color).pack(anchor="w")
+    tk.Label(f, text=sub, font=("Segoe UI", 8), bg=COLOR_SURFACE, fg=COLOR_SUBTEXT).pack(anchor="w")
+    return f
+
+
+# ══════════════════════════════════════════════════════════════════
+# AttendanceApp
+# ══════════════════════════════════════════════════════════════════
 class AttendanceApp:
     def __init__(self, encoded_face_train, class_names, face_detection):
-        self.root = tk.Tk()
-        self.root.title("FaceID Attendance System")
-        self.root.configure(bg=BG_DARK)
-        self.root.resizable(True, True)
+        self.encoded_face_train = encoded_face_train
+        self.class_names = class_names
+        self.face_detection = face_detection
         self.imgtk = None
-        self._total_today = 0
-        self._session_count = 0
-        self._start_time = time.time()
 
-        self._apply_ttk_theme()
-        self._build_layout()
+        self.root = tk.Tk()
+        self.root.title("Attendance System v2")
+        self.root.configure(bg=COLOR_BG)
+        self.root.geometry("1100x700")
+        self._center()
 
-        self.cap = cv2.VideoCapture(0)
+        self._build_style()
+        self._build_ui()
+
+        # Camera
+        self.cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
 
         self.worker = RecognitionWorker(
-            self.cap, face_detection, encoded_face_train, class_names,
-            update_callback=self._on_frame_update,
+            self.cap, self.face_detection,
+            self.encoded_face_train, self.class_names,
+            on_frame=self._on_frame,
         )
 
-        # Đồng hồ & uptime
+    # ─── Layout ──────────────────────────────────────────────────
+    def _center(self):
+        self.root.update_idletasks()
+        w, h = 1100, 700
+        x = (self.root.winfo_screenwidth()  - w) // 2
+        y = (self.root.winfo_screenheight() - h) // 2
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+
+    def _build_style(self):
+        s = ttk.Style()
+        s.theme_use("clam")
+        s.configure("Dark.TNotebook",        background=COLOR_BG,      borderwidth=0)
+        s.configure("Dark.TNotebook.Tab",    background=COLOR_SURFACE, foreground=COLOR_SUBTEXT,
+                    font=("Segoe UI", 10, "bold"), padding=[16, 8])
+        s.map("Dark.TNotebook.Tab",
+              background=[("selected", COLOR_PRIMARY)],
+              foreground=[("selected", "white")])
+        s.configure("Dark.Treeview",         background=COLOR_SURFACE, foreground=COLOR_TEXT,
+                    fieldbackground=COLOR_SURFACE, rowheight=26, font=("Segoe UI", 9))
+        s.configure("Dark.Treeview.Heading", background=COLOR_PRIMARY, foreground="white",
+                    font=("Segoe UI", 9, "bold"))
+        s.map("Dark.Treeview", background=[("selected", COLOR_PRIMARY)])
+
+    def _build_ui(self):
+        # Header
+        hdr = tk.Frame(self.root, bg=COLOR_PRIMARY, height=48)
+        hdr.pack(fill=tk.X)
+        hdr.pack_propagate(False)
+        tk.Label(hdr, text="🎓  Attendance System v2",
+                 font=("Segoe UI", 14, "bold"), bg=COLOR_PRIMARY, fg="white").pack(side=tk.LEFT, padx=16, pady=10)
+        self._clock_lbl = tk.Label(hdr, text="", font=("Segoe UI", 11), bg=COLOR_PRIMARY, fg="white")
+        self._clock_lbl.pack(side=tk.RIGHT, padx=16)
         self._tick()
 
-    # ── TTK Theme ─────────────────────────────────────────────────────────────
-    def _apply_ttk_theme(self):
-        style = ttk.Style()
-        style.theme_use("clam")
+        # Notebook
+        nb = ttk.Notebook(self.root, style="Dark.TNotebook")
+        nb.pack(fill=tk.BOTH, expand=True, padx=8, pady=(6, 8))
 
-        style.configure(".", background=BG_DARK, foreground=TEXT_PRIMARY,
-                        font=FONT_LABEL, borderwidth=0)
+        self._tab_attendance(nb)
+        self._tab_dashboard(nb)
+        self._tab_students(nb)
+        self._tab_report(nb)
 
-        # Treeview
-        style.configure("Attendance.Treeview",
-                        background=BG_CARD,
-                        fieldbackground=BG_CARD,
-                        foreground=TEXT_PRIMARY,
-                        rowheight=32,
-                        font=FONT_LABEL)
-        style.configure("Attendance.Treeview.Heading",
-                        background=BG_HEADER,
-                        foreground=ACCENT,
-                        font=("Segoe UI", 10, "bold"),
-                        relief="flat")
-        style.map("Attendance.Treeview",
-                  background=[("selected", "#2a3a5c")],
-                  foreground=[("selected", TEXT_PRIMARY)])
-        style.map("Attendance.Treeview.Heading", relief=[("active", "flat")])
+        nb.bind("<<NotebookTabChanged>>", self._on_tab_change)
 
-        # Scrollbar
-        style.configure("Dark.Vertical.TScrollbar",
-                        background=BG_CARD, troughcolor=BG_DARK,
-                        arrowcolor=TEXT_MUTED, borderwidth=0)
+    def _tick(self):
+        self._clock_lbl.config(text=datetime.now().strftime("%H:%M:%S  %d/%m/%Y"))
+        self.root.after(1000, self._tick)
 
-        # Button
-        style.configure("Accent.TButton",
-                        background=ACCENT, foreground="#ffffff",
-                        font=("Segoe UI", 10, "bold"),
-                        padding=(14, 8), relief="flat")
-        style.map("Accent.TButton",
-                  background=[("active", "#3b6fd4"), ("pressed", "#2d54a8")])
+    # ─── Tab 1: Điểm danh ────────────────────────────────────────
+    def _tab_attendance(self, nb):
+        f = tk.Frame(nb, bg=COLOR_BG)
+        nb.add(f, text="📷  Điểm danh")
 
-        style.configure("Danger.TButton",
-                        background="#374151", foreground=TEXT_PRIMARY,
-                        font=("Segoe UI", 10),
-                        padding=(14, 8), relief="flat")
-        style.map("Danger.TButton",
-                  background=[("active", "#4b5563")])
+        left = tk.Frame(f, bg=COLOR_BG)
+        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(8, 4), pady=8)
 
-    # ── Layout ────────────────────────────────────────────────────────────────
-    def _build_layout(self):
-        # ── Header bar ──────────────────────────────────────────────────────
-        header = tk.Frame(self.root, bg=BG_HEADER, height=60)
-        header.pack(fill=tk.X, side=tk.TOP)
-        header.pack_propagate(False)
+        self.canvas = tk.Canvas(left, width=CANVAS_WIDTH, height=CANVAS_HEIGHT,
+                                bg="#000", highlightthickness=0)
+        self.canvas.pack()
 
-        tk.Label(header, text="⬡  FaceID Attendance",
-                 font=FONT_TITLE, bg=BG_HEADER, fg=TEXT_PRIMARY).pack(side=tk.LEFT, padx=20, pady=12)
+        status_bar = tk.Frame(left, bg=COLOR_SURFACE, pady=4)
+        status_bar.pack(fill=tk.X)
+        self._status_lbl = tk.Label(status_bar, text="⏳ Đang khởi động camera...",
+                                    font=("Segoe UI", 9), bg=COLOR_SURFACE, fg=COLOR_SUBTEXT)
+        self._status_lbl.pack(side=tk.LEFT, padx=10)
 
-        # Đồng hồ bên phải header
-        self.clock_label = tk.Label(header, text="", font=("Segoe UI", 13),
-                                    bg=BG_HEADER, fg=TEXT_MUTED)
-        self.clock_label.pack(side=tk.RIGHT, padx=20)
+        right = tk.Frame(f, bg=COLOR_BG, width=310)
+        right.pack(side=tk.RIGHT, fill=tk.Y, padx=(4, 8), pady=8)
+        right.pack_propagate(False)
 
-        # ── Body: camera (trái) + sidebar (phải) ────────────────────────────
-        body = tk.Frame(self.root, bg=BG_DARK)
-        body.pack(fill=tk.BOTH, expand=True, padx=12, pady=(8, 0))
+        _label(right, "Điểm danh hôm nay", 11, bold=True).pack(anchor="w", pady=(0, 6))
 
-        self._build_camera_panel(body)
-        self._build_sidebar(body)
+        cols = ("Tên", "Lớp", "Giờ")
+        self.attend_tree = ttk.Treeview(right, columns=cols, show="headings",
+                                        style="Dark.Treeview", height=18)
+        for c, w in zip(cols, [120, 80, 80]):
+            self.attend_tree.heading(c, text=c)
+            self.attend_tree.column(c, width=w, anchor="center")
+        self.attend_tree.pack(fill=tk.BOTH, expand=True)
+        sb = ttk.Scrollbar(right, orient=tk.VERTICAL, command=self.attend_tree.yview)
+        self.attend_tree.configure(yscrollcommand=sb.set)
 
-        # ── Status bar dưới cùng ────────────────────────────────────────────
-        self._build_statusbar()
+        _btn(right, "🗑  Làm trống CSV", lambda: self._do_empty_csv(),
+             color=COLOR_DANGER, width=22).pack(fill=tk.X, pady=(8, 0))
 
-    def _build_camera_panel(self, parent):
-        cam_frame = tk.Frame(parent, bg=BG_CARD, bd=0,
-                             highlightbackground=BORDER, highlightthickness=1)
-        cam_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 6), pady=4)
+    # ─── Tab 2: Dashboard ────────────────────────────────────────
+    def _tab_dashboard(self, nb):
+        self._dash_frame = tk.Frame(nb, bg=COLOR_BG)
+        nb.add(self._dash_frame, text="📊  Dashboard")
 
-        # Label trên camera
-        top_bar = tk.Frame(cam_frame, bg=BG_CARD, height=32)
-        top_bar.pack(fill=tk.X)
-        tk.Label(top_bar, text="● LIVE", font=("Segoe UI", 9, "bold"),
-                 bg=BG_CARD, fg=ACCENT_RED).pack(side=tk.LEFT, padx=10, pady=6)
-        self.fps_label = tk.Label(top_bar, text="FPS: --",
-                                  font=FONT_MONO, bg=BG_CARD, fg=TEXT_MUTED)
-        self.fps_label.pack(side=tk.RIGHT, padx=10)
+    def _refresh_dashboard(self):
+        for w in self._dash_frame.winfo_children():
+            w.destroy()
 
-        self.canvas = tk.Canvas(cam_frame, width=CANVAS_WIDTH, height=CANVAS_HEIGHT,
-                                bg="#000000", highlightthickness=0)
-        self.canvas.pack(padx=6, pady=(0, 6))
+        stats = get_stats()
+        total = stats["total_students"] or 1
+        rate  = round(stats["present_today"] / total * 100)
 
-        # Trạng thái nhận diện dưới camera
-        self.detect_label = tk.Label(cam_frame,
-                                     text="Đang khởi động camera...",
-                                     font=("Segoe UI", 10), bg=BG_CARD, fg=TEXT_MUTED)
-        self.detect_label.pack(pady=(0, 8))
+        # Thẻ thống kê
+        cards_row = tk.Frame(self._dash_frame, bg=COLOR_BG)
+        cards_row.pack(fill=tk.X, padx=16, pady=16)
 
-    def _build_sidebar(self, parent):
-        sidebar = tk.Frame(parent, bg=BG_DARK, width=320)
-        sidebar.pack(side=tk.RIGHT, fill=tk.Y, padx=(6, 0), pady=4)
-        sidebar.pack_propagate(False)
+        cards_data = [
+            ("👥 Tổng học sinh",   stats["total_students"], "trong CSDL",                  COLOR_PRIMARY),
+            ("✅ Có mặt hôm nay",  stats["present_today"],  "đã được điểm danh",            COLOR_SUCCESS),
+            ("❌ Vắng hôm nay",    stats["absent_today"],   "chưa có mặt",                  COLOR_DANGER),
+            ("📈 Tỉ lệ",           f"{rate}%",              f"{stats['present_today']}/{total} học sinh", COLOR_WARNING),
+        ]
+        for title, val, sub, color in cards_data:
+            c = _card(cards_row, title, val, sub, color)
+            c.pack(side=tk.LEFT, padx=6, pady=4, fill=tk.Y)
 
-        # ── Thống kê nhanh (3 card) ─────────────────────────────────────────
-        stats_frame = tk.Frame(sidebar, bg=BG_DARK)
-        stats_frame.pack(fill=tk.X, pady=(0, 10))
+        # Danh sách vắng
+        bot = tk.Frame(self._dash_frame, bg=COLOR_BG)
+        bot.pack(fill=tk.BOTH, expand=True, padx=16, pady=(0, 16))
 
-        self.stat_today   = self._stat_card(stats_frame, "Hôm nay",   "0")
-        self.stat_session = self._stat_card(stats_frame, "Phiên này", "0")
-        self.stat_uptime  = self._stat_card(stats_frame, "Uptime",    "00:00")
+        left_bot = tk.Frame(bot, bg=COLOR_SURFACE, padx=12, pady=10)
+        left_bot.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 8))
+        _label(left_bot, "Danh sách vắng hôm nay", 10, bold=True, color=COLOR_DANGER).pack(anchor="w", pady=(0, 6))
+        for name in stats["absent_names"]:
+            tk.Label(left_bot, text=f"• {name}", font=("Segoe UI", 9),
+                     bg=COLOR_SURFACE, fg=COLOR_TEXT, anchor="w").pack(fill=tk.X, pady=1)
+        if not stats["absent_names"]:
+            tk.Label(left_bot, text="🎉 Tất cả học sinh đã có mặt!",
+                     font=("Segoe UI", 10, "bold"), bg=COLOR_SURFACE, fg=COLOR_SUCCESS).pack(pady=10)
 
-        for card in (self.stat_today[0], self.stat_session[0], self.stat_uptime[0]):
-            card.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=3)
+        # Điểm danh theo lớp
+        right_bot = tk.Frame(bot, bg=COLOR_SURFACE, padx=12, pady=10)
+        right_bot.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+        _label(right_bot, "Điểm danh theo lớp", 10, bold=True).pack(anchor="w", pady=(0, 6))
+        if stats["by_class"]:
+            for cls, cnt in stats["by_class"].items():
+                row = tk.Frame(right_bot, bg=COLOR_SURFACE)
+                row.pack(fill=tk.X, pady=2)
+                tk.Label(row, text=f"Lớp {cls}", font=("Segoe UI", 9), bg=COLOR_SURFACE, fg=COLOR_TEXT).pack(side=tk.LEFT)
+                tk.Label(row, text=f"{cnt} lượt", font=("Segoe UI", 9, "bold"),
+                         bg=COLOR_SURFACE, fg=COLOR_PRIMARY).pack(side=tk.RIGHT)
+        else:
+            tk.Label(right_bot, text="(Chưa có dữ liệu)", font=("Segoe UI", 9),
+                     bg=COLOR_SURFACE, fg=COLOR_SUBTEXT).pack()
 
-        # ── Log điểm danh ───────────────────────────────────────────────────
-        log_header = tk.Frame(sidebar, bg=BG_DARK)
-        log_header.pack(fill=tk.X, pady=(0, 4))
-        tk.Label(log_header, text="Nhật ký điểm danh",
-                 font=("Segoe UI", 11, "bold"), bg=BG_DARK, fg=TEXT_PRIMARY).pack(side=tk.LEFT)
-        self.badge_label = tk.Label(log_header, text="0",
-                                    font=("Segoe UI", 9, "bold"),
-                                    bg=ACCENT, fg="white", padx=8, pady=2)
-        self.badge_label.pack(side=tk.RIGHT)
+    # ─── Tab 3: Quản lý học sinh ─────────────────────────────────
+    def _tab_students(self, nb):
+        f = tk.Frame(nb, bg=COLOR_BG)
+        nb.add(f, text="👤  Học sinh")
 
-        tree_wrap = tk.Frame(sidebar, bg=BG_CARD,
-                             highlightbackground=BORDER, highlightthickness=1)
-        tree_wrap.pack(fill=tk.BOTH, expand=True)
+        # Thanh công cụ
+        toolbar = tk.Frame(f, bg=COLOR_SURFACE, pady=6)
+        toolbar.pack(fill=tk.X, padx=8, pady=(8, 0))
 
-        self.tree = ttk.Treeview(tree_wrap, style="Attendance.Treeview",
-                                 show="headings", selectmode="browse")
-        self.tree["columns"] = ("Name", "Class", "Time", "Date")
-        col_cfg = [("Name", 100), ("Class", 70), ("Time", 75), ("Date", 85)]
-        for col, w in col_cfg:
-            self.tree.column(col, width=w, anchor="center")
-            self.tree.heading(col, text=col)
+        self._stu_name_var  = tk.StringVar()
+        self._stu_class_var = tk.StringVar()
 
-        vsb = ttk.Scrollbar(tree_wrap, orient="vertical",
-                             command=self.tree.yview,
-                             style="Dark.Vertical.TScrollbar")
-        self.tree.configure(yscrollcommand=vsb.set)
-        vsb.pack(side=tk.RIGHT, fill=tk.Y)
-        self.tree.pack(fill=tk.BOTH, expand=True)
+        for lbl, var, w in [("Tên:", self._stu_name_var, 18), ("Lớp:", self._stu_class_var, 10)]:
+            tk.Label(toolbar, text=lbl, font=("Segoe UI", 9), bg=COLOR_SURFACE, fg=COLOR_TEXT).pack(side=tk.LEFT, padx=(10, 2))
+            tk.Entry(toolbar, textvariable=var, font=("Segoe UI", 9), width=w,
+                     bg=COLOR_BG, fg=COLOR_TEXT, insertbackground=COLOR_TEXT,
+                     relief=tk.FLAT, bd=4).pack(side=tk.LEFT, padx=(0, 6))
 
-        # Tag màu cho hàng Unknown
-        self.tree.tag_configure("unknown", foreground=ACCENT_RED)
-        self.tree.tag_configure("known",   foreground=ACCENT_GREEN)
+        _btn(toolbar, "➕ Thêm",    self._add_student,    color=COLOR_SUCCESS, width=10).pack(side=tk.LEFT, padx=4)
+        _btn(toolbar, "✏️ Sửa",    self._edit_student,   color=COLOR_WARNING,  width=10).pack(side=tk.LEFT, padx=4)
+        _btn(toolbar, "🗑 Xóa",    self._delete_student, color=COLOR_DANGER,   width=10).pack(side=tk.LEFT, padx=4)
+        _btn(toolbar, "📸 Thêm ảnh",self._add_photo,     color=COLOR_PRIMARY,  width=12).pack(side=tk.LEFT, padx=4)
+        _btn(toolbar, "🔄 Tải lại mã hóa", self._rebuild_encodings,
+             color="#0f766e", width=18).pack(side=tk.RIGHT, padx=10)
 
-        # ── Nút hành động ───────────────────────────────────────────────────
-        btn_frame = tk.Frame(sidebar, bg=BG_DARK)
-        btn_frame.pack(fill=tk.X, pady=(8, 4))
+        # Bảng học sinh
+        cols = ("Tên", "Lớp", "Ảnh mẫu trong Pe/")
+        self.stu_tree = ttk.Treeview(f, columns=cols, show="headings",
+                                     style="Dark.Treeview", height=20)
+        for c, w in zip(cols, [200, 120, 280]):
+            self.stu_tree.heading(c, text=c)
+            self.stu_tree.column(c, width=w, anchor="center")
+        self.stu_tree.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+        sb = ttk.Scrollbar(f, orient=tk.VERTICAL, command=self.stu_tree.yview)
+        self.stu_tree.configure(yscrollcommand=sb.set)
+        self._refresh_students()
 
-        ttk.Button(btn_frame, text="📥  Xuất Excel",
-                   style="Accent.TButton",
-                   command=self._handle_export_excel).pack(side=tk.LEFT, expand=True,
-                                                           fill=tk.X, padx=(0, 4))
-        ttk.Button(btn_frame, text="🗑  Làm trống",
-                   style="Danger.TButton",
-                   command=self._handle_clear).pack(side=tk.LEFT, expand=True,
-                                                    fill=tk.X, padx=(4, 0))
+    def _refresh_students(self):
+        for row in self.stu_tree.get_children():
+            self.stu_tree.delete(row)
+        df = load_students()
+        IMAGE_DIR.mkdir(exist_ok=True)
+        for _, r in df.iterrows():
+            # Đếm số ảnh mẫu có trong Pe/ thuộc về người này
+            photos = [p for p in IMAGE_DIR.iterdir()
+                      if p.stem.split("_")[0].lower() == r["Name"].lower()
+                      or p.stem.rsplit("_", 1)[0].lower() == r["Name"].lower()]
+            self.stu_tree.insert("", "end", values=(r["Name"], r["Class"], f"{len(photos)} ảnh"))
 
-    def _stat_card(self, parent, label_text, init_val):
-        """Tạo 1 card thống kê nhỏ, trả về (frame, value_label)."""
-        card = tk.Frame(parent, bg=BG_CARD,
-                        highlightbackground=BORDER, highlightthickness=1)
-        tk.Label(card, text=label_text,
-                 font=("Segoe UI", 8), bg=BG_CARD, fg=TEXT_MUTED).pack(pady=(8, 0))
-        val = tk.Label(card, text=init_val,
-                       font=FONT_STAT, bg=BG_CARD, fg=ACCENT)
-        val.pack(pady=(0, 8))
-        return card, val
+    def _add_student(self):
+        name  = self._stu_name_var.get().strip()
+        class_ = self._stu_class_var.get().strip()
+        ok, msg = add_student(name, class_)
+        messagebox.showinfo("Thêm học sinh", msg) if ok else messagebox.showerror("Lỗi", msg)
+        if ok:
+            self._stu_name_var.set(""); self._stu_class_var.set("")
+            self._refresh_students()
 
-    def _build_statusbar(self):
-        bar = tk.Frame(self.root, bg=BG_HEADER, height=28)
-        bar.pack(fill=tk.X, side=tk.BOTTOM)
-        bar.pack_propagate(False)
+    def _delete_student(self):
+        sel = self.stu_tree.focus()
+        if not sel:
+            messagebox.showwarning("Chưa chọn", "Vui lòng chọn học sinh cần xóa.")
+            return
+        name = self.stu_tree.item(sel)["values"][0]
+        if not messagebox.askyesno("Xác nhận", f"Xóa học sinh '{name}'?\n(Ảnh mẫu trong Pe/ sẽ được xóa luôn)"):
+            return
+        # Xóa ảnh liên quan trong Pe/
+        for p in list(IMAGE_DIR.iterdir()):
+            base = p.stem.rsplit("_", 1)[0] if (len(p.stem.rsplit("_", 1)) == 2 and p.stem.rsplit("_", 1)[1].isdigit()) else p.stem.split("_")[0]
+            if base.lower() == name.lower():
+                p.unlink(missing_ok=True)
+        ok, msg = delete_student(name)
+        messagebox.showinfo("Kết quả", msg) if ok else messagebox.showerror("Lỗi", msg)
+        self._refresh_students()
 
-        self.status_label = tk.Label(bar, text="Hệ thống sẵn sàng",
-                                     font=("Segoe UI", 9), bg=BG_HEADER, fg=TEXT_MUTED)
-        self.status_label.pack(side=tk.LEFT, padx=12)
+    def _edit_student(self):
+        sel = self.stu_tree.focus()
+        if not sel:
+            messagebox.showwarning("Chưa chọn", "Vui lòng chọn học sinh cần sửa.")
+            return
+        old_name  = self.stu_tree.item(sel)["values"][0]
+        old_class = self.stu_tree.item(sel)["values"][1]
+        new_name  = simpledialog.askstring("Sửa tên",  "Tên mới:", initialvalue=old_name,  parent=self.root)
+        if not new_name: return
+        new_class = simpledialog.askstring("Sửa lớp",  "Lớp mới:", initialvalue=old_class, parent=self.root)
+        if new_class is None: return
+        ok, msg = update_student(old_name, new_name, new_class)
+        messagebox.showinfo("Kết quả", msg) if ok else messagebox.showerror("Lỗi", msg)
+        self._refresh_students()
 
-        self.cam_status = tk.Label(bar, text="◉ Camera đang kết nối...",
-                                   font=("Segoe UI", 9), bg=BG_HEADER, fg=ACCENT_RED)
-        self.cam_status.pack(side=tk.RIGHT, padx=12)
+    def _add_photo(self):
+        """Chọn ảnh từ máy → copy vào Pe/ với tên chuẩn."""
+        sel = self.stu_tree.focus()
+        if not sel:
+            messagebox.showwarning("Chưa chọn", "Chọn học sinh trước khi thêm ảnh.")
+            return
+        name  = self.stu_tree.item(sel)["values"][0]
+        class_ = self.stu_tree.item(sel)["values"][1]
+        files = filedialog.askopenfilenames(
+            title="Chọn ảnh mẫu",
+            filetypes=[("Image files", "*.jpg *.jpeg *.png *.bmp")]
+        )
+        if not files: return
+        IMAGE_DIR.mkdir(exist_ok=True)
+        # Tìm số thứ tự tiếp theo
+        existing = [p for p in IMAGE_DIR.iterdir()
+                    if p.stem.rsplit("_", 1)[0].lower() == f"{name}_{class_}".lower()
+                    or p.stem.rsplit("_", 1)[0].lower() == name.lower()]
+        idx = len(existing) + 1
+        for fpath in files:
+            ext  = Path(fpath).suffix.lower()
+            dest = IMAGE_DIR / f"{name}_{class_}_{idx}{ext}"
+            shutil.copy2(fpath, dest)
+            idx += 1
+        messagebox.showinfo("Thêm ảnh", f"✅ Đã thêm {len(files)} ảnh cho '{name}'. Nhớ bấm 'Tải lại mã hóa'!")
+        self._refresh_students()
 
-    # ── Callbacks & update ────────────────────────────────────────────────────
-    def _on_frame_update(self, img_bgr, recognitions):
+    def _rebuild_encodings(self):
+        """Rebuild encoding trong thread phụ (không đứng GUI)."""
+        from face_encoder import rebuild_face_database
+        self._status_lbl.config(text="🔄 Đang tải lại mã hóa khuôn mặt...")
+
+        def _task():
+            encs, names = rebuild_face_database()
+            self.worker.encoded_face_train = encs
+            self.worker.class_names        = names
+            self.root.after(0, lambda: self._status_lbl.config(
+                text=f"✅ Tải lại xong — {len(encs)} người trong CSDL"
+            ))
+        threading.Thread(target=_task, daemon=True).start()
+
+    # ─── Tab 4: Báo cáo ─────────────────────────────────────────
+    def _tab_report(self, nb):
+        f = tk.Frame(nb, bg=COLOR_BG)
+        nb.add(f, text="📋  Báo cáo")
+
+        # Filter bar
+        bar = tk.Frame(f, bg=COLOR_SURFACE, pady=8)
+        bar.pack(fill=tk.X, padx=8, pady=(8, 0))
+
+        self._rpt_from = tk.StringVar()
+        self._rpt_to   = tk.StringVar()
+        self._rpt_cls  = tk.StringVar(value="Tất cả")
+
+        for lbl, var, w in [
+            ("Từ ngày\n(YYYY-MM-DD):", self._rpt_from, 12),
+            ("Đến ngày\n(YYYY-MM-DD):", self._rpt_to,  12),
+        ]:
+            tk.Label(bar, text=lbl, font=("Segoe UI", 8), bg=COLOR_SURFACE, fg=COLOR_SUBTEXT,
+                     justify=tk.LEFT).pack(side=tk.LEFT, padx=(12, 2))
+            tk.Entry(bar, textvariable=var, font=("Segoe UI", 9), width=w,
+                     bg=COLOR_BG, fg=COLOR_TEXT, insertbackground=COLOR_TEXT,
+                     relief=tk.FLAT, bd=4).pack(side=tk.LEFT, padx=(0, 10))
+
+        tk.Label(bar, text="Lớp:", font=("Segoe UI", 9), bg=COLOR_SURFACE, fg=COLOR_TEXT).pack(side=tk.LEFT)
+        self._cls_combo = ttk.Combobox(bar, textvariable=self._rpt_cls, width=10,
+                                       font=("Segoe UI", 9), state="readonly")
+        self._cls_combo.pack(side=tk.LEFT, padx=(4, 12))
+
+        _btn(bar, "🔍 Xem trước", self._preview_report, color=COLOR_PRIMARY, width=14).pack(side=tk.LEFT, padx=4)
+        _btn(bar, "📥 Xuất Excel", self._export_excel,  color=COLOR_SUCCESS,  width=14).pack(side=tk.LEFT, padx=4)
+
+        # Preview table
+        cols = ("Tên", "Lớp", "Giờ", "Ngày")
+        self.rpt_tree = ttk.Treeview(f, columns=cols, show="headings",
+                                     style="Dark.Treeview", height=22)
+        for c, w in zip(cols, [200, 100, 100, 120]):
+            self.rpt_tree.heading(c, text=c)
+            self.rpt_tree.column(c, width=w, anchor="center")
+        self.rpt_tree.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+
+        self._rpt_count = tk.Label(f, text="", font=("Segoe UI", 9),
+                                   bg=COLOR_BG, fg=COLOR_SUBTEXT)
+        self._rpt_count.pack(anchor="e", padx=16)
+
+    def _update_class_combo(self):
+        df = load_attendance_df()
+        classes = ["Tất cả"] + sorted(df["Class"].dropna().unique().tolist()) if not df.empty else ["Tất cả"]
+        self._cls_combo["values"] = classes
+
+    def _preview_report(self):
+        from database import filter_attendance
+        df = filter_attendance(
+            self._rpt_from.get() or None,
+            self._rpt_to.get()   or None,
+            self._rpt_cls.get(),
+        )
+        for row in self.rpt_tree.get_children():
+            self.rpt_tree.delete(row)
+        for _, r in df.iterrows():
+            self.rpt_tree.insert("", "end", values=(r["Name"], r["Class"], r["Time"], r["Date"]))
+        self._rpt_count.config(text=f"Tổng: {len(df)} bản ghi")
+
+    def _export_excel(self):
+        ok, msg = export_to_excel(
+            date_from=self._rpt_from.get() or None,
+            date_to=self._rpt_to.get()     or None,
+            class_=self._rpt_cls.get(),
+        )
+        (messagebox.showinfo if ok else messagebox.showerror)("Xuất Excel", msg)
+
+    # ─── Sự kiện chung ───────────────────────────────────────────
+    def _on_tab_change(self, event):
+        tab = event.widget.tab(event.widget.select(), "text").strip()
+        if "Dashboard" in tab:
+            self._refresh_dashboard()
+        if "Báo cáo" in tab:
+            self._update_class_combo()
+            self._preview_report()
+        if "Học sinh" in tab:
+            self._refresh_students()
+
+    def _do_empty_csv(self):
+        if messagebox.askyesno("Xác nhận", "Xóa toàn bộ dữ liệu điểm danh?"):
+            empty_csv()
+            for row in self.attend_tree.get_children():
+                self.attend_tree.delete(row)
+
+    # ─── Camera callback ─────────────────────────────────────────
+    def _on_frame(self, img_bgr, recognitions):
         self.root.after(0, self._update_gui, img_bgr, recognitions)
 
     def _update_gui(self, img_bgr, recognitions):
-        # Camera
-        img_resized = cv2.resize(img_bgr, (CANVAS_WIDTH, CANVAS_HEIGHT))
-        cv2image = cv2.cvtColor(img_resized, cv2.COLOR_BGR2RGBA)
-        img_pil = Image.fromarray(cv2image)
-        self.imgtk = ImageTk.PhotoImage(image=img_pil)
+        # Cập nhật video
+        resized    = cv2.resize(img_bgr, (CANVAS_WIDTH, CANVAS_HEIGHT))
+        rgba       = cv2.cvtColor(resized, cv2.COLOR_BGR2RGBA)
+        self.imgtk = ImageTk.PhotoImage(image=Image.fromarray(rgba))
         self.canvas.create_image(0, 0, anchor=tk.NW, image=self.imgtk)
 
-        # Status camera
-        self.cam_status.config(text="◉ Camera đang hoạt động", fg=ACCENT_GREEN)
-
+        # Cập nhật bảng điểm danh (chỉ thêm bản ghi mới, không xóa toàn bộ)
         if recognitions:
-            # Xoá cũ, thêm mới
-            for item in self.tree.get_children():
-                self.tree.delete(item)
+            existing_names = {
+                self.attend_tree.item(i)["values"][0]
+                for i in self.attend_tree.get_children()
+            }
+            today = datetime.now().strftime("%Y-%m-%d")
+            for name, cls, time_, date in recognitions:
+                if name != "Unknown" and name not in existing_names and date == today:
+                    self.attend_tree.insert("", 0, values=(name, cls, time_))
+                    existing_names.add(name)
 
-            new_names = set()
-            for rec in recognitions:
-                name, cls, t, d = rec
-                tag = "unknown" if name == "Unknown" else "known"
-                self.tree.insert("", "end", values=(name, cls, t, d), tags=(tag,))
-                if name != "Unknown":
-                    new_names.add(name)
+        # Status
+        n = len([r for r in recognitions if r[0] != "Unknown"]) if recognitions else 0
+        self._status_lbl.config(
+            text=f"🟢 Camera OK  |  Phát hiện: {len(recognitions)} mặt  |  Nhận diện: {n} người"
+        )
 
-            # Cập nhật detect label
-            known = [r for r in recognitions if r[0] != "Unknown"]
-            if known:
-                names = ", ".join(r[0] for r in known)
-                self.detect_label.config(text=f"✓ Đã nhận diện: {names}", fg=ACCENT_GREEN)
-                self._session_count = max(self._session_count, len(known))
-            else:
-                self.detect_label.config(text="Đang tìm kiếm khuôn mặt...", fg=TEXT_MUTED)
-
-            # Cập nhật badge
-            self.badge_label.config(text=str(len(self.tree.get_children())))
-
-            # Cập nhật stat session
-            self.stat_session[1].config(text=str(self._session_count))
-
-        # Cập nhật stat "hôm nay" từ DB
-        try:
-            df = load_attendance_df()
-            today = datetime.now().strftime('%Y-%m-%d')
-            today_count = len(df[df['Date'] == today]) if not df.empty and 'Date' in df.columns else 0
-            self.stat_today[1].config(text=str(today_count))
-        except Exception:
-            pass
-
-    def _tick(self):
-        """Cập nhật đồng hồ và uptime mỗi giây."""
-        now_str = datetime.now().strftime("%d/%m/%Y   %H:%M:%S")
-        self.clock_label.config(text=now_str)
-
-        elapsed = int(time.time() - self._start_time)
-        h, r = divmod(elapsed, 3600)
-        m, s = divmod(r, 60)
-        uptime = f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
-        self.stat_uptime[1].config(text=uptime)
-
-        self.root.after(1000, self._tick)
-
-    # ── Xử lý nút ─────────────────────────────────────────────────────────────
-    def _handle_export_excel(self):
-        self.status_label.config(text="Đang xuất Excel...", fg=ACCENT)
-        success = export_to_excel()
-        if success:
-            self.status_label.config(text="✓ Đã xuất Attendance.xlsx thành công", fg=ACCENT_GREEN)
-            messagebox.showinfo("Xuất Excel", "Đã xuất file Attendance.xlsx thành công!")
-        else:
-            self.status_label.config(text="✗ Xuất Excel thất bại", fg=ACCENT_RED)
-            messagebox.showerror(
-                "Xuất Excel",
-                "Xuất file thất bại (có thể chưa có dữ liệu hoặc file đang mở).\n"
-                "Xem Terminal để biết chi tiết.",
-            )
-
-    def _handle_clear(self):
-        if messagebox.askyesno("Xác nhận", "Bạn có chắc muốn XÓA TOÀN BỘ dữ liệu điểm danh?"):
-            ok = empty_csv()
-            if ok:
-                for item in self.tree.get_children():
-                    self.tree.delete(item)
-                self.badge_label.config(text="0")
-                self.stat_today[1].config(text="0")
-                self._session_count = 0
-                self.stat_session[1].config(text="0")
-                self.status_label.config(text="✓ Đã làm trống dữ liệu điểm danh", fg=ACCENT_GREEN)
-
-    # ── Vòng đời ──────────────────────────────────────────────────────────────
+    # ─── Vòng đời ────────────────────────────────────────────────
     def run(self):
-        thread = threading.Thread(target=self.worker.start, daemon=True)
-        thread.start()
+        t = threading.Thread(target=self.worker.start, daemon=True)
+        t.start()
         self.root.mainloop()
-
         self.worker.stop()
         self.cap.release()
         cv2.destroyAllWindows()

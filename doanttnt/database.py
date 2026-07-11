@@ -1,339 +1,165 @@
-"""
-database.py
-============
-🟢 PHỤ TRÁCH: Phần CSDL (Cơ sở dữ liệu) của hệ thống điểm danh.
-
-Chức năng:
-- Khởi tạo / làm trống "CSDL" dạng file CSV (Attendance.csv)
-- Ghi nhận điểm danh (tự động chống trùng: mỗi người chỉ điểm danh 1 lần/ngày)
-- Đọc toàn bộ dữ liệu điểm danh
-- Xuất báo cáo điểm danh ra file Excel (.xlsx) đẹp, có màu sắc và thống kê
-"""
-import os
-import threading
-import winsound
+"""database.py — CSDL điểm danh & quản lý học sinh (v2)"""
+import os, threading, winsound
 from datetime import datetime
-
 import pandas as pd
-from openpyxl import Workbook
-from openpyxl.styles import (
-    Font, PatternFill, Alignment, Border, Side, GradientFill
-)
+from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
-from openpyxl.chart import BarChart, Reference
+from config import CSV_PATH, EXCEL_PATH, STUDENTS_CSV
 
-from config import CSV_PATH, EXCEL_PATH
-
-# Cache trong RAM để chống điểm danh trùng trong cùng 1 phiên + 1 ngày
 _last_attendance = {}
 
-# ── Bảng màu Excel ──────────────────────────────────────────────────────────
-_CLR_HEADER_BG   = "1E3A5F"   # Xanh đậm – tiêu đề cột
-_CLR_HEADER_FG   = "FFFFFF"   # Trắng – chữ tiêu đề
-_CLR_TITLE_BG    = "0F2942"   # Xanh rất đậm – hàng tiêu đề báo cáo
-_CLR_ROW_ODD     = "EBF2FB"   # Xanh cực nhạt – hàng lẻ
-_CLR_ROW_EVEN    = "FFFFFF"   # Trắng – hàng chẵn
-_CLR_ACCENT      = "2563EB"   # Xanh accent
-_CLR_GREEN_BG    = "D1FAE5"   # Xanh lá nhạt – stat card
-_CLR_GREEN_FG    = "065F46"   # Xanh lá đậm
-_CLR_STAT_BG     = "F0F9FF"   # Xanh trời rất nhạt – tổng kết
-_CLR_BORDER      = "CBD5E1"   # Xám nhạt – viền
+# ── Students ────────────────────────────────────────────────────
+def _ensure_students():
+    if not STUDENTS_CSV.exists():
+        pd.DataFrame(columns=["Name","Class"]).to_csv(STUDENTS_CSV, index=False)
 
+def load_students():
+    _ensure_students()
+    return pd.read_csv(STUDENTS_CSV, encoding="utf-8")
 
-def _thin_border(sides="all"):
-    thin = Side(style="thin", color=_CLR_BORDER)
-    none = Side(style=None)
-    s = thin if "a" in sides or "t" in sides else none
-    e = thin if "a" in sides or "r" in sides else none
-    b = thin if "a" in sides or "b" in sides else none
-    w = thin if "a" in sides or "l" in sides else none
-    return Border(top=s, right=e, bottom=b, left=w)
+def add_student(name, class_):
+    name, class_ = name.strip(), class_.strip()
+    if not name: return False, "Tên không được để trống."
+    df = load_students()
+    if name.lower() in df["Name"].str.lower().values:
+        return False, f"Học sinh '{name}' đã tồn tại."
+    df = pd.concat([df, pd.DataFrame([{"Name":name,"Class":class_}])], ignore_index=True)
+    df.to_csv(STUDENTS_CSV, index=False)
+    return True, f"✅ Đã thêm '{name}'."
 
+def delete_student(name):
+    df = load_students()
+    mask = df["Name"].str.lower() == name.lower()
+    if not mask.any(): return False, f"Không tìm thấy '{name}'."
+    df[~mask].to_csv(STUDENTS_CSV, index=False)
+    return True, f"✅ Đã xóa '{name}'."
 
-# ── KHỞI TẠO / LÀM TRỐNG CSDL ─────────────────────────────────────────────
-def empty_csv() -> bool:
+def update_student(old_name, new_name, new_class):
+    df = load_students()
+    mask = df["Name"].str.lower() == old_name.lower()
+    if not mask.any(): return False, f"Không tìm thấy '{old_name}'."
+    df.loc[mask, "Name"] = new_name.strip()
+    df.loc[mask, "Class"] = new_class.strip()
+    df.to_csv(STUDENTS_CSV, index=False)
+    return True, f"✅ Đã cập nhật '{old_name}' → '{new_name}'."
+
+# ── Attendance CSV ───────────────────────────────────────────────
+def empty_csv():
     try:
-        with open(CSV_PATH, mode='w', encoding='utf-8') as f:
-            f.write('Name,Class,Time,Date\n')
-        print("🔄 Đã khởi tạo mới file Attendance.csv")
+        with open(CSV_PATH, mode="w", encoding="utf-8") as f:
+            f.write("Name,Class,Time,Date\n")
+        _last_attendance.clear()
+        print("🔄 Đã khởi tạo mới Attendance.csv")
         return True
     except PermissionError:
-        print("❌ LỖI: Không thể khởi tạo file – Attendance.csv đang mở trong Excel!")
-        return False
+        print("❌ Attendance.csv đang mở!"); return False
 
+def ensure_csv_exists():
+    if not CSV_PATH.exists(): empty_csv()
 
-def ensure_csv_exists() -> None:
-    if not CSV_PATH.exists():
-        empty_csv()
-
-
-# ── GHI ĐIỂM DANH ───────────────────────────────────────────────────────────
-def mark_attendance(name: str, class_: str) -> bool:
-    global _last_attendance
+def mark_attendance(name, class_):
     now = datetime.now()
-    current_date = now.strftime('%Y-%m-%d')
-    current_time = now.strftime('%H:%M:%S')
-
-    key = f"{name}_{current_date}"
-    if key in _last_attendance:
-        return False
-
+    key = f"{name}_{now.strftime('%Y-%m-%d')}"
+    if key in _last_attendance: return False
     _last_attendance[key] = now
-    print(f"\n{'='*50}\n🔥 THÀNH CÔNG: Điểm danh [{name}] - Lớp [{class_}]\n{'='*50}")
-
     try:
-        with open(CSV_PATH, mode='a', encoding='utf-8') as f:
-            f.write(f'{name},{class_},{current_time},{current_date}\n')
-            f.flush()
-            os.fsync(f.fileno())
-
-        threading.Thread(target=lambda: winsound.Beep(1000, 150), daemon=True).start()
+        with open(CSV_PATH, mode="a", encoding="utf-8") as f:
+            f.write(f"{name},{class_},{now.strftime('%H:%M:%S')},{now.strftime('%Y-%m-%d')}\n")
+            f.flush(); os.fsync(f.fileno())
+        threading.Thread(target=lambda: winsound.Beep(1000,150), daemon=True).start()
         return True
-    except PermissionError:
-        print("\n❌ LỖI GHI FILE: Bạn đang mở file 'Attendance.csv' bằng Excel!")
-        return False
     except Exception as e:
-        print(f"❌ Lỗi hệ thống khi ghi file: {e}")
-        return False
+        print(f"❌ Lỗi ghi file: {e}"); return False
 
-
-# ── ĐỌC DỮ LIỆU ─────────────────────────────────────────────────────────────
-def load_attendance_df() -> pd.DataFrame:
+def load_attendance_df():
     ensure_csv_exists()
-    try:
-        return pd.read_csv(CSV_PATH, encoding='utf-8')
-    except Exception as e:
-        print(f"❌ Lỗi khi đọc CSV: {e}")
-        return pd.DataFrame(columns=['Name', 'Class', 'Time', 'Date'])
+    try: return pd.read_csv(CSV_PATH, encoding="utf-8")
+    except: return pd.DataFrame(columns=["Name","Class","Time","Date"])
 
-
-# ── XUẤT EXCEL ĐẸP ──────────────────────────────────────────────────────────
-def export_to_excel(filepath=None) -> bool:
-    """
-    Xuất báo cáo điểm danh ra file Excel (.xlsx) được định dạng đầy đủ:
-    - Sheet 1: Danh sách điểm danh (có màu xen kẽ, header nổi bật, freeze pane)
-    - Sheet 2: Thống kê tóm tắt (theo ngày, theo lớp) + biểu đồ cột
-    """
-    target_path = filepath or EXCEL_PATH
+def filter_attendance(date_from=None, date_to=None, class_=None):
     df = load_attendance_df()
+    if df.empty: return df
+    df["Date"] = pd.to_datetime(df["Date"])
+    if date_from: df = df[df["Date"] >= pd.to_datetime(date_from)]
+    if date_to:   df = df[df["Date"] <= pd.to_datetime(date_to)]
+    if class_ and class_ != "Tất cả": df = df[df["Class"] == class_]
+    df["Date"] = df["Date"].dt.strftime("%Y-%m-%d")
+    return df
 
-    if df.empty:
-        print("⚠️ Chưa có dữ liệu điểm danh nào để xuất.")
-        return False
+def get_stats(df=None):
+    if df is None: df = load_attendance_df()
+    today = datetime.now().strftime("%Y-%m-%d")
+    sdf   = load_students()
+    present = set(df[df["Date"]==today]["Name"].str.lower()) if not df.empty else set()
+    all_s   = set(sdf["Name"].str.lower()) if not sdf.empty else set()
+    absent  = all_s - present
+    by_cls  = df.groupby("Class")["Name"].count().to_dict() if not df.empty and "Class" in df.columns else {}
+    return {"total_records":len(df),"present_today":len(present),"absent_today":len(absent),
+            "absent_names":[n for n in sdf["Name"] if n.lower() in absent],
+            "by_class":by_cls,"total_students":len(sdf)}
+
+# ── Excel export ─────────────────────────────────────────────────
+def export_to_excel(date_from=None, date_to=None, class_=None, filepath=None):
+    target = filepath or EXCEL_PATH
+    df = filter_attendance(date_from, date_to, class_)
+    if df.empty: return False, "Chưa có dữ liệu để xuất."
+    stats = get_stats(df)
+
+    HDR   = PatternFill("solid", fgColor="7C3AED")
+    EVEN  = PatternFill("solid", fgColor="2A2A3E")
+    ODD   = PatternFill("solid", fgColor="1E1E2E")
+    ABSENT_FILL = PatternFill("solid", fgColor="7F1D1D")
+    WH    = Font(color="FFFFFF", bold=True)
+    NR    = Font(color="E2E8F0")
+    CTR   = Alignment(horizontal="center", vertical="center")
+    thin  = Side(style="thin", color="3B3B5C")
+    BDR   = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    def style_sheet(ws, df_s):
+        for c, h in enumerate(df_s.columns, 1):
+            cell = ws.cell(row=1, column=c, value=h)
+            cell.fill, cell.font, cell.alignment, cell.border = HDR, WH, CTR, BDR
+        for r, row in enumerate(df_s.itertuples(index=False), 2):
+            fill = EVEN if r % 2 == 0 else ODD
+            for c, val in enumerate(row, 1):
+                cell = ws.cell(row=r, column=c, value=val)
+                cell.fill, cell.font, cell.alignment, cell.border = fill, NR, CTR, BDR
+        for c, col in enumerate(df_s.columns, 1):
+            mx = max(df_s[col].astype(str).map(len).max() if len(df_s) else 0, len(col)) + 4
+            ws.column_dimensions[get_column_letter(c)].width = mx
 
     try:
-        wb = Workbook()
+        with pd.ExcelWriter(target, engine="openpyxl") as writer:
+            df.to_excel(writer, index=False, sheet_name="Tổng hợp")
+            style_sheet(writer.sheets["Tổng hợp"], df)
+            ws = writer.sheets["Tổng hợp"]
+            sc = len(df.columns) + 2
+            for i,(k,v) in enumerate([("📊 Thống kê",""),("Tổng bản ghi",stats["total_records"]),
+                ("Có mặt hôm nay",stats["present_today"]),("Vắng hôm nay",stats["absent_today"]),
+                ("Tổng học sinh",stats["total_students"])], 1):
+                ws.cell(row=i,column=sc,value=k).font = WH
+                ws.cell(row=i,column=sc+1,value=v).font = NR
+                if i==1: ws.cell(row=i,column=sc).fill = HDR
+            ws.column_dimensions[get_column_letter(sc)].width = 22
+            ws.column_dimensions[get_column_letter(sc+1)].width = 12
 
-        _build_detail_sheet(wb, df)
-        _build_summary_sheet(wb, df)
+            adf = pd.DataFrame({"Học sinh vắng hôm nay": stats["absent_names"]})
+            adf.to_excel(writer, index=False, sheet_name="Vắng hôm nay")
+            ws2 = writer.sheets["Vắng hôm nay"]
+            for r in range(1, len(adf)+2):
+                cell = ws2.cell(row=r, column=1)
+                cell.fill = HDR if r==1 else ABSENT_FILL
+                cell.font = WH; cell.alignment = CTR; cell.border = BDR
+            ws2.column_dimensions["A"].width = 30
 
-        wb.save(target_path)
-        print(f"✅ Đã xuất file Excel thành công: {target_path}")
-        return True
+            if "Class" in df.columns:
+                for cls, grp in df.groupby("Class"):
+                    sn = str(cls)[:31]
+                    grp.to_excel(writer, index=False, sheet_name=sn)
+                    style_sheet(writer.sheets[sn], grp)
 
+        return True, f"✅ Đã xuất: {target.name}"
     except PermissionError:
-        print(f"❌ LỖI: File '{target_path}' đang mở ở chương trình khác!")
-        return False
+        return False, f"❌ File đang mở, vui lòng đóng lại."
     except Exception as e:
-        print(f"❌ Lỗi khi xuất Excel: {e}")
-        return False
-
-
-def _build_detail_sheet(wb: Workbook, df: pd.DataFrame):
-    """Sheet 1 – Danh sách điểm danh chi tiết."""
-    ws = wb.active
-    ws.title = "Điểm Danh"
-    ws.sheet_view.showGridLines = False
-
-    # Tiêu đề báo cáo (merge A1:E1)
-    ws.merge_cells("A1:E1")
-    title_cell = ws["A1"]
-    title_cell.value = "BÁO CÁO ĐIỂM DANH – FACE RECOGNITION SYSTEM"
-    title_cell.font  = Font(name="Segoe UI", size=14, bold=True, color=_CLR_HEADER_FG)
-    title_cell.fill  = PatternFill("solid", fgColor=_CLR_TITLE_BG)
-    title_cell.alignment = Alignment(horizontal="center", vertical="center")
-    ws.row_dimensions[1].height = 36
-
-    # Dòng thông tin xuất
-    ws.merge_cells("A2:E2")
-    info = ws["A2"]
-    info.value = f"Xuất lúc: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}   |   Tổng: {len(df)} bản ghi"
-    info.font  = Font(name="Segoe UI", size=9, italic=True, color="64748B")
-    info.alignment = Alignment(horizontal="center")
-    ws.row_dimensions[2].height = 18
-
-    ws.row_dimensions[3].height = 6   # Khoảng cách
-
-    # Header cột (hàng 4)
-    COLS = ["STT", "Họ và Tên", "Lớp", "Giờ vào", "Ngày"]
-    for col_idx, col_name in enumerate(COLS, start=1):
-        cell = ws.cell(row=4, column=col_idx, value=col_name)
-        cell.font      = Font(name="Segoe UI", size=10, bold=True, color=_CLR_HEADER_FG)
-        cell.fill      = PatternFill("solid", fgColor=_CLR_HEADER_BG)
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        cell.border    = _thin_border()
-    ws.row_dimensions[4].height = 28
-
-    # Dữ liệu (bắt đầu từ hàng 5)
-    for row_idx, (_, row) in enumerate(df.iterrows(), start=5):
-        bg = _CLR_ROW_ODD if (row_idx % 2 == 1) else _CLR_ROW_EVEN
-        fill = PatternFill("solid", fgColor=bg)
-
-        vals = [row_idx - 4, row.get("Name", ""), row.get("Class", ""),
-                row.get("Time", ""), row.get("Date", "")]
-        aligns = ["center", "left", "center", "center", "center"]
-
-        for col_idx, (val, aln) in enumerate(zip(vals, aligns), start=1):
-            cell = ws.cell(row=row_idx, column=col_idx, value=val)
-            cell.font      = Font(name="Segoe UI", size=10)
-            cell.fill      = fill
-            cell.alignment = Alignment(horizontal=aln, vertical="center")
-            cell.border    = _thin_border()
-        ws.row_dimensions[row_idx].height = 22
-
-    # Độ rộng cột
-    col_widths = [6, 28, 14, 14, 14]
-    for i, w in enumerate(col_widths, start=1):
-        ws.column_dimensions[get_column_letter(i)].width = w
-
-    # Freeze tiêu đề
-    ws.freeze_panes = "A5"
-
-    # Cột A (padding trái)
-    ws.column_dimensions["A"].width = 6
-
-
-def _build_summary_sheet(wb: Workbook, df: pd.DataFrame):
-    """Sheet 2 – Thống kê tổng hợp theo ngày & theo lớp."""
-    ws = wb.create_sheet("Thống Kê")
-    ws.sheet_view.showGridLines = False
-
-    def _section_title(ws, row, text, cols=4):
-        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=cols)
-        c = ws.cell(row=row, column=1, value=text)
-        c.font      = Font(name="Segoe UI", size=11, bold=True, color=_CLR_HEADER_FG)
-        c.fill      = PatternFill("solid", fgColor=_CLR_HEADER_BG)
-        c.alignment = Alignment(horizontal="left", vertical="center", indent=1)
-        ws.row_dimensions[row].height = 26
-        return c
-
-    def _col_header(ws, row, col, text):
-        c = ws.cell(row=row, column=col, value=text)
-        c.font      = Font(name="Segoe UI", size=10, bold=True, color=_CLR_HEADER_FG)
-        c.fill      = PatternFill("solid", fgColor=_CLR_ACCENT)
-        c.alignment = Alignment(horizontal="center", vertical="center")
-        c.border    = _thin_border()
-        ws.row_dimensions[row].height = 24
-
-    # ── Tổng quan ─────────────────────────────────────────────────────────
-    _section_title(ws, 1, "  📋  THỐNG KÊ TỔNG QUAN")
-
-    overview = [
-        ("Tổng số lượt điểm danh",  len(df)),
-        ("Số người khác nhau",       df["Name"].nunique()  if "Name"  in df.columns else 0),
-        ("Số lớp khác nhau",         df["Class"].nunique() if "Class" in df.columns else 0),
-        ("Số ngày có dữ liệu",       df["Date"].nunique()  if "Date"  in df.columns else 0),
-    ]
-
-    for i, (label, val) in enumerate(overview, start=2):
-        fill = PatternFill("solid", fgColor=_CLR_STAT_BG)
-        cl = ws.cell(row=i, column=1, value=label)
-        cv = ws.cell(row=i, column=2, value=val)
-        for c in (cl, cv):
-            c.font      = Font(name="Segoe UI", size=10)
-            c.fill      = fill
-            c.border    = _thin_border()
-            c.alignment = Alignment(vertical="center", indent=1)
-        cv.font      = Font(name="Segoe UI", size=10, bold=True, color=_CLR_ACCENT)
-        cv.alignment = Alignment(horizontal="center", vertical="center")
-        ws.row_dimensions[i].height = 22
-
-    ws.row_dimensions[6].height = 12  # Khoảng cách
-
-    # ── Theo ngày ─────────────────────────────────────────────────────────
-    row_cursor = 7
-    _section_title(ws, row_cursor, "  📅  ĐIỂM DANH THEO NGÀY")
-    row_cursor += 1
-
-    _col_header(ws, row_cursor, 1, "Ngày")
-    _col_header(ws, row_cursor, 2, "Số lượt")
-    _col_header(ws, row_cursor, 3, "Số người")
-    row_cursor += 1
-
-    date_stat_start = row_cursor
-    if "Date" in df.columns and "Name" in df.columns:
-        by_date = (df.groupby("Date")
-                     .agg(luot=("Name", "count"), nguoi=("Name", "nunique"))
-                     .reset_index()
-                     .sort_values("Date", ascending=False))
-
-        for i, (_, r) in enumerate(by_date.iterrows()):
-            bg = _CLR_ROW_ODD if i % 2 == 0 else _CLR_ROW_EVEN
-            fill = PatternFill("solid", fgColor=bg)
-            vals = [r["Date"], r["luot"], r["nguoi"]]
-            for col_idx, v in enumerate(vals, start=1):
-                c = ws.cell(row=row_cursor, column=col_idx, value=v)
-                c.font      = Font(name="Segoe UI", size=10)
-                c.fill      = fill
-                c.alignment = Alignment(horizontal="center", vertical="center")
-                c.border    = _thin_border()
-            ws.row_dimensions[row_cursor].height = 22
-            row_cursor += 1
-    date_stat_end = row_cursor - 1
-
-    ws.row_dimensions[row_cursor].height = 12
-    row_cursor += 1
-
-    # ── Theo lớp ──────────────────────────────────────────────────────────
-    _section_title(ws, row_cursor, "  🏫  ĐIỂM DANH THEO LỚP")
-    row_cursor += 1
-    _col_header(ws, row_cursor, 1, "Lớp")
-    _col_header(ws, row_cursor, 2, "Số lượt")
-    _col_header(ws, row_cursor, 3, "Số người")
-    row_cursor += 1
-
-    class_stat_start = row_cursor
-    if "Class" in df.columns and "Name" in df.columns:
-        by_class = (df.groupby("Class")
-                      .agg(luot=("Name", "count"), nguoi=("Name", "nunique"))
-                      .reset_index()
-                      .sort_values("luot", ascending=False))
-
-        for i, (_, r) in enumerate(by_class.iterrows()):
-            bg = _CLR_ROW_ODD if i % 2 == 0 else _CLR_ROW_EVEN
-            fill = PatternFill("solid", fgColor=bg)
-            vals = [r["Class"], r["luot"], r["nguoi"]]
-            for col_idx, v in enumerate(vals, start=1):
-                c = ws.cell(row=row_cursor, column=col_idx, value=v)
-                c.font      = Font(name="Segoe UI", size=10)
-                c.fill      = fill
-                c.alignment = Alignment(horizontal="center", vertical="center")
-                c.border    = _thin_border()
-            ws.row_dimensions[row_cursor].height = 22
-            row_cursor += 1
-    class_stat_end = row_cursor - 1
-
-    # ── Biểu đồ cột (điểm danh theo ngày) ────────────────────────────────
-    if date_stat_end > date_stat_start:
-        chart = BarChart()
-        chart.type       = "col"
-        chart.title      = "Lượt điểm danh theo ngày"
-        chart.y_axis.title = "Số lượt"
-        chart.x_axis.title = "Ngày"
-        chart.style      = 10
-        chart.width      = 18
-        chart.height     = 10
-        chart.grouping   = "clustered"
-
-        data_ref  = Reference(ws, min_col=2, max_col=2,
-                              min_row=date_stat_start - 1, max_row=date_stat_end)
-        cats_ref  = Reference(ws, min_col=1,
-                              min_row=date_stat_start, max_row=date_stat_end)
-        chart.add_data(data_ref, titles_from_data=True)
-        chart.set_categories(cats_ref)
-        ws.add_chart(chart, f"E2")
-
-    # Độ rộng cột
-    ws.column_dimensions["A"].width = 22
-    ws.column_dimensions["B"].width = 14
-    ws.column_dimensions["C"].width = 14
+        return False, f"❌ Lỗi: {e}"
